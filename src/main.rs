@@ -864,13 +864,6 @@ impl LibeminApp {
             return;
         }
 
-        if self.batch_booking.day_overrides.is_empty() {
-            self.generate_day_overrides();
-            if self.batch_booking.day_overrides.is_empty() {
-                return;
-            }
-        }
-
         let Some(_) = &self.api else {
             self.set_status(StatusKind::Error, "Esegui prima il login");
             return;
@@ -1221,14 +1214,9 @@ impl eframe::App for LibeminApp {
                         });
 
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Genera giorni").clicked() {
-                            self.generate_day_overrides();
-                        }
-                        if ui.button("Invia prenotazioni multiple").clicked() {
-                            self.submit_batch_bookings();
-                        }
-                    });
+                    if ui.button("Genera giorni").clicked() {
+                        self.generate_day_overrides();
+                    }
                 });
 
                 if !self.batch_booking.day_overrides.is_empty() {
@@ -1311,6 +1299,11 @@ impl eframe::App for LibeminApp {
                                     }
                                 });
                         });
+
+                        ui.add_space(12.0);
+                        if ui.button("Invia prenotazioni multiple").clicked() {
+                            self.submit_batch_bookings();
+                        }
                     });
                 }
 
