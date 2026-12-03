@@ -963,7 +963,7 @@ impl eframe::App for LibeminApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_pending_job(ctx);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Libemin");
             ui.label("Helper desktop leggero per Libemax: login, discovery del form ore e invio diretto via HTTP.");
             ui.small("La password non viene salvata. La sessione viene riusata localmente finche' Libemax la mantiene valida.");
@@ -1349,7 +1349,7 @@ impl eframe::App for LibeminApp {
             ui.add_space(10.0);
             ui.separator();
             self.render_status(ui);
-        });
+        }));
 
         if let Some(message) = &self.busy_message {
             egui::Area::new(egui::Id::new("busy_overlay"))
