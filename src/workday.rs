@@ -97,6 +97,14 @@ pub fn compute_badge_slots(defaults: &[(i32, i32)], permessi: &[Permesso]) -> Ve
 }
 
 pub fn validate_day(slots: &[(i32, i32)], permessi: &[Permesso]) -> Result<(), String> {
+    if slots.iter().any(|&(start, end)| start >= end) {
+        return Err("l'inizio deve precedere la fine".to_owned());
+    }
+    let mut sorted = slots.to_vec();
+    sorted.sort();
+    if sorted.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err("fasce sovrapposte".to_owned());
+    }
     let overlaps = slots.iter().any(|&slot| {
         permessi.iter().any(|p| {
             if p.whole_day {
@@ -128,6 +136,9 @@ pub fn check_day(date: NaiveDate, badges: &[(i32, i32)], permessi: &[Permesso]) 
     let label = format!("{wd} {}", date.format("%d/%m/%Y"));
     let mut out = Vec::new();
     for &b in badges {
+        if b.0 >= b.1 {
+            continue; // badge aperto: nessun minuto, nessuna sovrapposizione
+        }
         for p in permessi {
             let range = if p.whole_day {
                 Some(b)
@@ -276,6 +287,33 @@ mod tests {
             validate_day(&[(t("09:00"), t("10:00"))], &[whole(day)])
                 .unwrap_err()
                 .contains("sovrappone")
+        );
+    }
+    #[test]
+    fn validate_rejects_reversed_and_overlapping_slots() {
+        let day = d("17/12/2026");
+        assert!(
+            validate_day(&[(t("13:00"), t("09:00"))], &[p(day, "10:00", "11:00")])
+                .unwrap_err()
+                .contains("precedere")
+        );
+        let mut slots = def().to_vec();
+        slots.push((t("18:00"), t("19:00")));
+        slots.push((t("19:00"), t("18:00")));
+        assert!(validate_day(&slots, &[p(day, "10:00", "11:00")]).is_err());
+        assert!(
+            validate_day(&[(t("09:00"), t("11:00")), (t("10:00"), t("12:00"))], &[])
+                .unwrap_err()
+                .contains("fasce sovrapposte")
+        );
+        assert!(validate_day(&[(t("09:00"), t("11:00")), (t("11:00"), t("12:00"))], &[]).is_ok());
+    }
+    #[test]
+    fn zero_length_badge_counts_nothing() {
+        let day = d("22/12/2026");
+        assert_eq!(
+            check_day(day, &[(540, 540)], &[whole(day)]),
+            Vec::<String>::new()
         );
     }
     #[test]

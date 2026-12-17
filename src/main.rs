@@ -614,14 +614,27 @@ impl LibeminApp {
                         ),
                     );
                 }
-                Err(error) => self.set_status(StatusKind::Error, error),
+                Err(error) => {
+                    self.batch_booking.day_overrides.clear();
+                    if error.contains("Sessione non autenticata") {
+                        self.session_expired();
+                    } else {
+                        self.set_status(StatusKind::Error, error);
+                    }
+                }
             },
             JobResult::CheckMonth(result) => match result {
                 Ok(report) => {
                     self.month_check = Some(report);
                     self.set_status(StatusKind::Info, "Controllo del mese completato");
                 }
-                Err(error) => self.set_status(StatusKind::Error, error),
+                Err(error) => {
+                    if error.contains("Sessione non autenticata") {
+                        self.session_expired();
+                    } else {
+                        self.set_status(StatusKind::Error, error);
+                    }
+                }
             },
         }
     }
@@ -1539,6 +1552,18 @@ mod tests {
             r,
             vec!["Me 03/02/2027: 00:00 (badge 00:00 + permessi 00:00)".to_owned()]
         );
+    }
+
+    #[test]
+    fn open_badge_marks_day_filled_and_adds_no_minutes() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let open = [(date, 540, 540)];
+        let plans = build_day_plans(vec![date], &[(540, 780), (840, 1080)], &[], &open);
+        assert!(plans[0].already_filled);
+        let first = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let r = month_report(first, &[], &open);
+        assert!(r.iter().any(|l| l.starts_with("Ma 22/12/2026: 00:00")));
+        assert!(!r.iter().any(|l| l.contains("sovrapposizione")));
     }
 
     #[test]

@@ -1139,11 +1139,19 @@ fn parse_datatable_rows(body: &str) -> Result<Vec<Value>> {
         }
         bail!(extract_primary_error(&value))
     }
-    value
+    let rows = value
         .get("data")
         .and_then(Value::as_array)
         .cloned()
-        .context("datatable response has no data array")
+        .context("datatable response has no data array")?;
+    let total = value
+        .get("recordsFiltered")
+        .or_else(|| value.get("recordsTotal"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+    if total.is_some_and(|n| n > rows.len() as u64) {
+        bail!("Troppi risultati da Libemax: restringi il periodo")
+    }
+    Ok(rows)
 }
 
 fn is_cancelled(stato: &str) -> bool {
@@ -1221,10 +1229,11 @@ fn parse_badges(rows: &[Value]) -> Result<Vec<(NaiveDate, i32, i32)>> {
     for row in rows {
         let field = |name: &str| strip_html(row.get(name).and_then(Value::as_str).unwrap_or(""));
         let ora_fine = field("ora_fine");
-        if ora_fine.is_empty() {
-            continue; // badge ancora aperto
-        }
         let (date, start) = parse_badge_time(&field("ora_inizio"))?;
+        if ora_fine.is_empty() {
+            badges.push((date, start, start)); // badge ancora aperto: lunghezza zero
+            continue;
+        }
         let (_, end) = parse_badge_time(&ora_fine)?;
         badges.push((date, start, end));
     }
@@ -1484,6 +1493,14 @@ mod tests {
     }
 
     #[test]
+    fn datatable_truncated_fails_closed() {
+        let err = parse_datatable_rows(r#"{"recordsFiltered":2,"data":[{"a":1}]}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Troppi risultati"));
+    }
+
+    #[test]
     fn datatable_rows_and_login_page() {
         assert_eq!(
             parse_datatable_rows(r#"{"recordsTotal":1,"data":[{"tipo":"ROL"}]}"#)
@@ -1544,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn badges_skip_open_and_reject_garbage() {
+    fn badges_keep_open_as_zero_length() {
         let rows: Vec<Value> = serde_json::from_str(
             r#"[{"ora_inizio":"Me 23/12/2026 09:00","ora_fine":"Me 23/12/2026 13:00"},
                 {"ora_inizio":"Gi 24/12/2026 09:00","ora_fine":" <b></b> "}]"#,
@@ -1552,7 +1569,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parse_badges(&rows).unwrap(),
-            vec![(d("23/12/2026"), 540, 780)]
+            vec![(d("23/12/2026"), 540, 780), (d("24/12/2026"), 540, 540)]
         );
         let bad: Vec<Value> =
             serde_json::from_str(r#"[{"ora_inizio":"Me 23/12/2026 09:00","ora_fine":"boh"}]"#)
