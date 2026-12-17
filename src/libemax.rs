@@ -549,15 +549,7 @@ impl LibemaxApi {
             "cliente_id",
             "ore_ord",
         ];
-        let mut badges = Vec::new();
-        for row in self.fetch_datatable("admin_timbratura", &columns, from, to)? {
-            let field =
-                |name: &str| strip_html(row.get(name).and_then(Value::as_str).unwrap_or(""));
-            let (date, start) = parse_badge_time(&field("ora_inizio"))?;
-            let (_, end) = parse_badge_time(&field("ora_fine"))?;
-            badges.push((date, start, end));
-        }
-        Ok(badges)
+        parse_badges(&self.fetch_datatable("admin_timbratura", &columns, from, to)?)
     }
 
     fn fetch_datatable(
@@ -1141,6 +1133,12 @@ fn parse_datatable_rows(body: &str) -> Result<Vec<Value>> {
     }
     let value: Value = serde_json::from_str(body)
         .with_context(|| format!("failed to parse datatable response: {}", body.trim()))?;
+    if truthy(value.get("error")) {
+        if value.pointer("/dettagli/unauthenticated").is_some() {
+            bail!("Sessione non autenticata o scaduta: effettua di nuovo il login")
+        }
+        bail!(extract_primary_error(&value))
+    }
     value
         .get("data")
         .and_then(Value::as_array)
@@ -1192,14 +1190,21 @@ fn parse_periodo(periodo: &str, tipo: &str) -> Result<Vec<Permesso>> {
         let mut out = Vec::new();
         let mut date = first;
         while date <= last {
-            let start = if date == first { first_start } else { 0 }.max(9 * 60);
-            let end = if date == last { last_end } else { 24 * 60 }.min(18 * 60);
-            if start < end {
+            let (start, end, whole_day) = if first == last {
+                (first_start, last_end, false)
+            } else if date == first {
+                (first_start, 18 * 60, false)
+            } else if date == last {
+                (9 * 60, last_end, false)
+            } else {
+                (0, 0, true)
+            };
+            if whole_day || start < end {
                 out.push(Permesso {
                     date,
                     start,
                     end,
-                    whole_day: false,
+                    whole_day,
                     tipo: tipo.to_string(),
                 });
             }
@@ -1209,6 +1214,21 @@ fn parse_periodo(periodo: &str, tipo: &str) -> Result<Vec<Permesso>> {
     }
 
     bail!("Periodo del permesso non riconosciuto: {periodo}")
+}
+
+fn parse_badges(rows: &[Value]) -> Result<Vec<(NaiveDate, i32, i32)>> {
+    let mut badges = Vec::new();
+    for row in rows {
+        let field = |name: &str| strip_html(row.get(name).and_then(Value::as_str).unwrap_or(""));
+        let ora_fine = field("ora_fine");
+        if ora_fine.is_empty() {
+            continue; // badge ancora aperto
+        }
+        let (date, start) = parse_badge_time(&field("ora_inizio"))?;
+        let (_, end) = parse_badge_time(&ora_fine)?;
+        badges.push((date, start, end));
+    }
+    Ok(badges)
 }
 
 fn parse_badge_time(value: &str) -> Result<(NaiveDate, i32)> {
@@ -1475,5 +1495,68 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Sessione non autenticata"));
+    }
+
+    #[test]
+    fn periodo_same_day_before_nine() {
+        let v = parse_periodo("Da Ve 18/12/2026 08:00 a Ve 18/12/2026 16:00", "ROL").unwrap();
+        assert_eq!(
+            v,
+            vec![Permesso {
+                date: d("18/12/2026"),
+                start: 480,
+                end: 960,
+                whole_day: false,
+                tipo: "ROL".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn periodo_multi_day_timed() {
+        let v = parse_periodo("Da Lu 29/12/2026 08:00 a Me 31/12/2026 16:00", "ROL").unwrap();
+        let p = |date: &str, start, end, whole_day| Permesso {
+            date: d(date),
+            start,
+            end,
+            whole_day,
+            tipo: "ROL".into(),
+        };
+        assert_eq!(
+            v,
+            vec![
+                p("29/12/2026", 480, 1080, false),
+                p("30/12/2026", 0, 0, true),
+                p("31/12/2026", 540, 960, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn datatable_expired_session_json() {
+        let body = r#"{"error":true,"dettagli":{"unauthenticated":["Unauthenticated"]}}"#;
+        let err = parse_datatable_rows(body).unwrap_err().to_string();
+        assert!(err.contains("Sessione non autenticata"));
+        let err = parse_datatable_rows(r#"{"error":"Boom"}"#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Boom");
+    }
+
+    #[test]
+    fn badges_skip_open_and_reject_garbage() {
+        let rows: Vec<Value> = serde_json::from_str(
+            r#"[{"ora_inizio":"Me 23/12/2026 09:00","ora_fine":"Me 23/12/2026 13:00"},
+                {"ora_inizio":"Gi 24/12/2026 09:00","ora_fine":" <b></b> "}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_badges(&rows).unwrap(),
+            vec![(d("23/12/2026"), 540, 780)]
+        );
+        let bad: Vec<Value> =
+            serde_json::from_str(r#"[{"ora_inizio":"Me 23/12/2026 09:00","ora_fine":"boh"}]"#)
+                .unwrap();
+        assert!(parse_badges(&bad).is_err());
     }
 }
