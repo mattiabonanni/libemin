@@ -16,6 +16,7 @@ use crate::libemax::{
 use crate::storage::{
     SavedSettings, delete_cookie_store, has_cookie_store, load_settings, save_settings,
 };
+use crate::workday::{Permesso, compute_badge_slots, format_minutes, is_working_day, validate_day};
 
 const WORKDAY_START_MINUTES: i32 = 8 * 60;
 const WORKDAY_END_MINUTES: i32 = 19 * 60;
@@ -51,35 +52,93 @@ enum StatusKind {
 }
 
 #[derive(Clone)]
-struct DailyOverride {
+struct DayPlan {
     date: String,
-    enabled: bool,
+    /// Empty means the default workplace.
     client_id: String,
-    morning_start_time: String,
-    morning_end_time: String,
-    afternoon_start_time: String,
-    afternoon_end_time: String,
+    permessi: Vec<Permesso>,
+    slots: Vec<(String, String)>,
+    already_filled: bool,
 }
 
-impl DailyOverride {
-    fn new(
-        date: String,
-        client_id: String,
-        morning_start_time: String,
-        morning_end_time: String,
-        afternoon_start_time: String,
-        afternoon_end_time: String,
-    ) -> Self {
-        Self {
-            date,
-            enabled: false,
-            client_id,
-            morning_start_time,
-            morning_end_time,
-            afternoon_start_time,
-            afternoon_end_time,
+fn build_day_plans(
+    dates: Vec<NaiveDate>,
+    defaults: &[(i32, i32)],
+    permessi: &[Permesso],
+    badges: &[(NaiveDate, i32, i32)],
+) -> Vec<DayPlan> {
+    dates
+        .into_iter()
+        .filter(|date| is_working_day(*date))
+        .map(|date| {
+            let day_permessi: Vec<Permesso> = permessi
+                .iter()
+                .filter(|permesso| permesso.date == date)
+                .cloned()
+                .collect();
+            let already_filled = badges.iter().any(|(badge_date, _, _)| *badge_date == date);
+            let slots = if already_filled {
+                Vec::new()
+            } else {
+                compute_badge_slots(defaults, &day_permessi)
+                    .into_iter()
+                    .map(|(start, end)| (format_minutes(start), format_minutes(end)))
+                    .collect()
+            };
+            DayPlan {
+                date: date.format("%d/%m/%Y").to_string(),
+                client_id: String::new(),
+                permessi: day_permessi,
+                slots,
+                already_filled,
+            }
+        })
+        .collect()
+}
+
+fn build_batch_submissions(
+    days: &[DayPlan],
+    default_workplace: &str,
+) -> Result<Vec<BookingSubmission>, String> {
+    let mut submissions = Vec::new();
+
+    for day in days.iter().filter(|day| !day.already_filled) {
+        let client_id = if day.client_id.is_empty() {
+            default_workplace
+        } else {
+            day.client_id.as_str()
+        };
+
+        let mut day_submissions = Vec::new();
+        for (index, (start, end)) in day.slots.iter().enumerate() {
+            let label = format!("fascia {}", index + 1);
+            if let Some(submission) =
+                build_segment_submission(&day.date, client_id, &label, start, end)?
+            {
+                day_submissions.push(submission);
+            }
         }
+
+        let minutes: Vec<(i32, i32)> = day_submissions
+            .iter()
+            .filter_map(|submission| {
+                Some((
+                    minutes_from_time(parse_ui_time(&submission.start_time)?),
+                    minutes_from_time(parse_ui_time(&submission.end_time)?),
+                ))
+            })
+            .collect();
+        validate_day(&minutes, &day.permessi)
+            .map_err(|error| format!("{}: {}", format_day_label(&day.date), error))?;
+
+        submissions.extend(day_submissions);
     }
+
+    if submissions.is_empty() {
+        return Err("Non c'e' nessuna fascia oraria da inviare".to_owned());
+    }
+
+    Ok(submissions)
 }
 
 struct BatchBookingDraft {
@@ -90,7 +149,7 @@ struct BatchBookingDraft {
     default_afternoon_start_time: String,
     default_afternoon_end_time: String,
     selected_workplace: Option<LookupItem>,
-    day_overrides: Vec<DailyOverride>,
+    day_overrides: Vec<DayPlan>,
 }
 
 impl BatchBookingDraft {
@@ -333,6 +392,7 @@ enum JobResult {
     RefreshDiscovery(Result<RefreshDiscoverySuccess, String>),
     RestoreSession(Result<RestoreSessionSuccess, String>),
     SubmitBatch(Result<SubmitBatchSuccess, String>),
+    GenerateDays(Result<Vec<DayPlan>, String>),
 }
 
 struct LoginSuccess {
@@ -506,6 +566,22 @@ impl LibeminApp {
                 Ok(success) => {
                     self.batch_results = success.results;
                     self.set_status(success.status_kind, success.status_text);
+                }
+                Err(error) => self.set_status(StatusKind::Error, error),
+            },
+            JobResult::GenerateDays(result) => match result {
+                Ok(days) => {
+                    let filled = days.iter().filter(|day| day.already_filled).count();
+                    let to_fill = days.len() - filled;
+                    self.batch_booking.day_overrides = days;
+                    self.batch_results.clear();
+                    self.set_status(
+                        StatusKind::Info,
+                        format!(
+                            "Giorni generati: {} da compilare, {} già compilati",
+                            to_fill, filled
+                        ),
+                    );
                 }
                 Err(error) => self.set_status(StatusKind::Error, error),
             },
@@ -766,97 +842,65 @@ impl LibeminApp {
             &self.batch_booking.range_start,
             &self.batch_booking.range_end,
         ) {
-            Ok(dates) => dates,
+            Ok(dates) => dates
+                .iter()
+                .filter_map(|date| NaiveDate::parse_from_str(date, "%d/%m/%Y").ok())
+                .collect::<Vec<_>>(),
             Err(error) => {
                 self.set_status(StatusKind::Error, error.to_string());
                 return;
             }
         };
+        let (Some(&first), Some(&last)) = (dates.first(), dates.last()) else {
+            return;
+        };
 
-        let default_client_id = self
-            .batch_booking
-            .selected_workplace
-            .as_ref()
-            .map(|item| item.id.clone())
-            .unwrap_or_default();
-
-        self.batch_booking.day_overrides = dates
-            .into_iter()
-            .map(|date| {
-                DailyOverride::new(
-                    date,
-                    default_client_id.clone(),
-                    self.batch_booking.default_morning_start_time.clone(),
-                    self.batch_booking.default_morning_end_time.clone(),
-                    self.batch_booking.default_afternoon_start_time.clone(),
-                    self.batch_booking.default_afternoon_end_time.clone(),
-                )
-            })
-            .collect();
-
-        self.batch_results.clear();
-        self.set_status(
-            StatusKind::Info,
-            "Giorni generati per la prenotazione multipla",
-        );
-    }
-
-    fn build_batch_submissions(
-        &self,
-        default_workplace: &str,
-    ) -> Result<Vec<BookingSubmission>, String> {
-        let mut submissions = Vec::new();
-
-        for day in &self.batch_booking.day_overrides {
-            let client_id = if day.enabled {
-                day.client_id.as_str()
-            } else {
-                default_workplace
-            };
-
-            let (morning_start_time, morning_end_time, afternoon_start_time, afternoon_end_time) =
-                if day.enabled {
-                    (
-                        day.morning_start_time.as_str(),
-                        day.morning_end_time.as_str(),
-                        day.afternoon_start_time.as_str(),
-                        day.afternoon_end_time.as_str(),
-                    )
-                } else {
-                    (
-                        self.batch_booking.default_morning_start_time.as_str(),
-                        self.batch_booking.default_morning_end_time.as_str(),
-                        self.batch_booking.default_afternoon_start_time.as_str(),
-                        self.batch_booking.default_afternoon_end_time.as_str(),
-                    )
-                };
-
-            if let Some(submission) = build_segment_submission(
-                &day.date,
-                client_id,
+        let draft = &self.batch_booking;
+        let fields = [
+            (
+                draft.default_morning_start_time.clone(),
+                draft.default_morning_end_time.clone(),
                 "mattina",
-                morning_start_time,
-                morning_end_time,
-            )? {
-                submissions.push(submission);
-            }
-
-            if let Some(submission) = build_segment_submission(
-                &day.date,
-                client_id,
+            ),
+            (
+                draft.default_afternoon_start_time.clone(),
+                draft.default_afternoon_end_time.clone(),
                 "pomeriggio",
-                afternoon_start_time,
-                afternoon_end_time,
-            )? {
-                submissions.push(submission);
+            ),
+        ];
+        let mut defaults = Vec::new();
+        for (start, end, label) in fields {
+            match (parse_ui_time(&start), parse_ui_time(&end)) {
+                (Some(start), Some(end)) => {
+                    defaults.push((minutes_from_time(start), minutes_from_time(end)));
+                }
+                _ => {
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("Orario di default non valido per la fascia {}", label),
+                    );
+                    return;
+                }
             }
         }
 
-        if submissions.is_empty() {
-            return Err("Non c'e' nessuna fascia oraria da inviare".to_owned());
+        if self.api.is_none() {
+            self.set_status(StatusKind::Error, "Esegui prima il login");
+            return;
         }
 
-        Ok(submissions)
+        let base_url = self.settings.base_url.clone();
+        let language = self.settings.language.clone();
+
+        self.start_job("Lettura permessi e timbrature...", move || {
+            let result = (|| -> anyhow::Result<Vec<DayPlan>> {
+                let api = LibemaxApi::new(&base_url, &language)?;
+                let permessi = api.list_permessi(first, last)?;
+                let badges = api.list_badges(first, last)?;
+                Ok(build_day_plans(dates, &defaults, &permessi, &badges))
+            })();
+            JobResult::GenerateDays(result.map_err(|error| error.to_string()))
+        });
     }
 
     fn submit_batch_bookings(&mut self) {
@@ -888,13 +932,14 @@ impl LibeminApp {
             .map(|item| item.id.clone())
             .unwrap_or_default();
 
-        let submissions = match self.build_batch_submissions(&default_workplace) {
-            Ok(submissions) => submissions,
-            Err(error) => {
-                self.set_status(StatusKind::Error, error);
-                return;
-            }
-        };
+        let submissions =
+            match build_batch_submissions(&self.batch_booking.day_overrides, &default_workplace) {
+                Ok(submissions) => submissions,
+                Err(error) => {
+                    self.set_status(StatusKind::Error, error);
+                    return;
+                }
+            };
 
         let base_url = self.settings.base_url.clone();
         let language = self.settings.language.clone();
@@ -1225,77 +1270,85 @@ impl eframe::App for LibeminApp {
                     ui.group(|ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(RichText::new("Override giornalieri").strong());
-                        ui.small("Attiva solo i giorni che vuoi personalizzare rispetto ai default.");
+                        ui.small("Le fasce sono calcolate attorno ai permessi. Modificale se serve.");
                         ui.add_space(8.0);
 
                         egui::ScrollArea::horizontal().show(ui, |ui| {
                             egui::Grid::new("day_overrides_grid")
-                                .num_columns(7)
+                                .num_columns(4)
                                 .spacing([16.0, 10.0])
                                 .striped(true)
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("Giorno").strong());
-                                    ui.label(RichText::new("Override").strong());
                                     ui.label(RichText::new("Luogo di lavoro").strong());
-                                    ui.label(RichText::new("Mattina dalle").strong());
-                                    ui.label(RichText::new("Mattina alle").strong());
-                                    ui.label(RichText::new("Pomeriggio dalle").strong());
-                                    ui.label(RichText::new("Pomeriggio alle").strong());
+                                    ui.label(RichText::new("Permessi").strong());
+                                    ui.label(RichText::new("Fasce").strong());
                                     ui.end_row();
 
                                     for day in &mut self.batch_booking.day_overrides {
                                         ui.label(format_day_label(&day.date));
-                                        ui.checkbox(&mut day.enabled, "");
 
-                                        ui.add_enabled_ui(day.enabled, |ui| {
-                                            egui::ComboBox::from_id_salt(format!("override_workplace_{}", day.date))
-                                                .width(180.0)
-                                                .selected_text(
-                                                    self.workplace_options
-                                                        .iter()
-                                                        .find(|item| item.id == day.client_id)
-                                                        .map(|item| compact_combo_label(&item.text, 18))
-                                                        .unwrap_or_else(|| "Default".to_owned()),
-                                                )
-                                                .show_ui(ui, |ui| {
-                                                    for item in &self.workplace_options {
-                                                        ui.selectable_value(
-                                                            &mut day.client_id,
-                                                            item.id.clone(),
-                                                            &item.text,
-                                                        );
+                                        egui::ComboBox::from_id_salt(format!("override_workplace_{}", day.date))
+                                            .width(180.0)
+                                            .selected_text(
+                                                self.workplace_options
+                                                    .iter()
+                                                    .find(|item| item.id == day.client_id)
+                                                    .map(|item| compact_combo_label(&item.text, 18))
+                                                    .unwrap_or_else(|| "Default".to_owned()),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut day.client_id,
+                                                    String::new(),
+                                                    "Default",
+                                                );
+                                                for item in &self.workplace_options {
+                                                    ui.selectable_value(
+                                                        &mut day.client_id,
+                                                        item.id.clone(),
+                                                        &item.text,
+                                                    );
+                                                }
+                                            });
+
+                                        ui.vertical(|ui| {
+                                            for permesso in &day.permessi {
+                                                if permesso.whole_day {
+                                                    ui.label(format!("{} giornata intera", permesso.tipo));
+                                                } else {
+                                                    ui.label(format!(
+                                                        "{} {}\u{2013}{}",
+                                                        permesso.tipo,
+                                                        format_minutes(permesso.start),
+                                                        format_minutes(permesso.end)
+                                                    ));
+                                                }
+                                            }
+                                        });
+
+                                        if day.already_filled {
+                                            ui.label("già compilato");
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                let mut remove = None;
+                                                for (index, (start, end)) in day.slots.iter_mut().enumerate() {
+                                                    time_picker(ui, start, &format!("{}_slot_{}_start", day.date, index));
+                                                    ui.label("-");
+                                                    time_picker(ui, end, &format!("{}_slot_{}_end", day.date, index));
+                                                    if ui.button("\u{2212}").clicked() {
+                                                        remove = Some(index);
                                                     }
-                                                });
-                                        });
-
-                                        ui.add_enabled_ui(day.enabled, |ui| {
-                                            time_picker(
-                                                ui,
-                                                &mut day.morning_start_time,
-                                                &format!("{}_morning_start", day.date),
-                                            );
-                                        });
-                                        ui.add_enabled_ui(day.enabled, |ui| {
-                                            time_picker(
-                                                ui,
-                                                &mut day.morning_end_time,
-                                                &format!("{}_morning_end", day.date),
-                                            );
-                                        });
-                                        ui.add_enabled_ui(day.enabled, |ui| {
-                                            time_picker(
-                                                ui,
-                                                &mut day.afternoon_start_time,
-                                                &format!("{}_afternoon_start", day.date),
-                                            );
-                                        });
-                                        ui.add_enabled_ui(day.enabled, |ui| {
-                                            time_picker(
-                                                ui,
-                                                &mut day.afternoon_end_time,
-                                                &format!("{}_afternoon_end", day.date),
-                                            );
-                                        });
+                                                    ui.add_space(8.0);
+                                                }
+                                                if let Some(index) = remove {
+                                                    day.slots.remove(index);
+                                                }
+                                                if ui.button("+").clicked() {
+                                                    day.slots.push(("14:00".to_owned(), "18:00".to_owned()));
+                                                }
+                                            });
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -1368,5 +1421,72 @@ impl eframe::App for LibeminApp {
                     });
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workday::Permesso;
+
+    #[test]
+    fn day_plans_skip_and_mark() {
+        // 18/12/2026 Fri (permesso 08-16), 19-20 weekend, 21 Mon (has a badge), 22 Tue (free)
+        let dates = (18..=22)
+            .map(|n| NaiveDate::from_ymd_opt(2026, 12, n).unwrap())
+            .collect();
+        let defaults = [(540, 780), (840, 1080)];
+        let permessi = [Permesso {
+            date: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+            start: 480,
+            end: 960,
+            whole_day: false,
+            tipo: "SOLIDARIETA".into(),
+        }];
+        let badges = [(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 540, 780)];
+        let plans = build_day_plans(dates, &defaults, &permessi, &badges);
+        assert_eq!(
+            plans.iter().map(|p| p.date.as_str()).collect::<Vec<_>>(),
+            ["18/12/2026", "21/12/2026", "22/12/2026"]
+        );
+        assert!(plans[0].slots.is_empty() && plans[0].permessi.len() == 1);
+        assert!(plans[1].already_filled);
+        assert_eq!(
+            plans[2].slots,
+            vec![
+                ("09:00".to_owned(), "13:00".to_owned()),
+                ("14:00".to_owned(), "18:00".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn submissions_refuse_slot_over_permesso() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let day = DayPlan {
+            date: "17/12/2026".into(),
+            client_id: String::new(),
+            already_filled: false,
+            permessi: vec![Permesso {
+                date,
+                start: 600,
+                end: 660,
+                whole_day: false,
+                tipo: "ROL".into(),
+            }],
+            slots: vec![("09:00".into(), "10:30".into())],
+        };
+        let err = build_batch_submissions(&[day.clone()], "3").unwrap_err();
+        assert!(err.contains("sovrappone") && err.contains("17/12/2026"));
+        let ok = DayPlan {
+            slots: vec![
+                ("09:00".into(), "10:00".into()),
+                ("11:00".into(), "12:00".into()),
+            ],
+            ..day
+        };
+        let subs = build_batch_submissions(&[ok], "3").unwrap();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].client_id, "3");
     }
 }
