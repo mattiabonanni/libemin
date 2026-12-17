@@ -405,6 +405,7 @@ struct LibeminApp {
     workplace_options: Vec<LookupItem>,
     batch_results: Vec<BatchBookingResult>,
     month_check: Option<(NaiveDate, Vec<String>)>,
+    check_month_first: NaiveDate,
     status: StatusMessage,
     busy_message: Option<String>,
     pending_job: Option<PendingJob>,
@@ -471,6 +472,7 @@ impl LibeminApp {
             workplace_options: Vec::new(),
             batch_results: Vec::new(),
             month_check: None,
+            check_month_first: Local::now().date_naive().with_day(1).unwrap(),
             status: StatusMessage::default(),
             busy_message: None,
             pending_job: None,
@@ -955,16 +957,12 @@ impl LibeminApp {
     }
 
     fn check_month(&mut self) {
-        let Some(date) = parse_ui_date(&self.batch_booking.range_start) else {
-            self.set_status(StatusKind::Error, "Data di inizio non valida");
-            return;
-        };
         if self.api.is_none() {
             self.set_status(StatusKind::Error, "Esegui prima il login");
             return;
         }
 
-        let first = date.with_day(1).unwrap();
+        let first = self.check_month_first;
         let last = first
             .checked_add_months(chrono::Months::new(1))
             .unwrap()
@@ -1329,47 +1327,15 @@ impl eframe::App for LibeminApp {
                                     &mut self.batch_booking.default_afternoon_end_time,
                                     "default_afternoon_end_time",
                                 );
-                                ui.add_space(12.0);
-                                if ui.button("Preset 8h").clicked() {
-                                    self.batch_booking.default_morning_start_time = "09:00".to_owned();
-                                    self.batch_booking.default_morning_end_time = "13:00".to_owned();
-                                    self.batch_booking.default_afternoon_start_time = "14:00".to_owned();
-                                    self.batch_booking.default_afternoon_end_time = "18:00".to_owned();
-                                }
                             });
                             ui.end_row();
                         });
 
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Genera giorni").clicked() {
-                            self.generate_day_overrides();
-                        }
-                        if ui.button("Controlla mese").clicked() {
-                            self.check_month();
-                        }
-                    });
+                    if ui.button("Genera giorni").clicked() {
+                        self.generate_day_overrides();
+                    }
                 });
-
-                if let Some((month, lines)) = &self.month_check {
-                    ui.add_space(14.0);
-                    ui.group(|ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("Controllo mese {}", month.format("%m/%Y")))
-                                .strong(),
-                        );
-                        if lines.is_empty() {
-                            ui.label(
-                                RichText::new("Nessun problema")
-                                    .color(Color32::from_rgb(60, 170, 110)),
-                            );
-                        }
-                        for line in lines {
-                            ui.label(RichText::new(line).color(Color32::from_rgb(220, 160, 60)));
-                        }
-                    });
-                }
 
                 if !self.batch_booking.day_overrides.is_empty() {
                     ui.add_space(14.0);
@@ -1466,6 +1432,42 @@ impl eframe::App for LibeminApp {
                         }
                     });
                 }
+
+                ui.add_space(14.0);
+                ui.heading("Controllo Mese");
+                ui.group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let mut month = self.check_month_first;
+                        if ui.button("\u{25C0}").clicked() {
+                            month = month.checked_sub_months(chrono::Months::new(1)).unwrap();
+                        }
+                        ui.label(RichText::new(month.format("%m/%Y").to_string()).strong());
+                        if ui.button("\u{25B6}").clicked() {
+                            month = month.checked_add_months(chrono::Months::new(1)).unwrap();
+                        }
+                        if month != self.check_month_first {
+                            self.check_month_first = month;
+                            self.month_check = None;
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Controlla").clicked() {
+                            self.check_month();
+                        }
+                    });
+                    if let Some((_, lines)) = &self.month_check {
+                        ui.add_space(6.0);
+                        if lines.is_empty() {
+                            ui.label(
+                                RichText::new("Nessun problema")
+                                    .color(Color32::from_rgb(60, 170, 110)),
+                            );
+                        }
+                        for line in lines {
+                            ui.label(RichText::new(line).color(Color32::from_rgb(220, 160, 60)));
+                        }
+                    }
+                });
 
                 if !self.batch_results.is_empty() {
                     ui.add_space(14.0);
