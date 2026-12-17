@@ -16,7 +16,9 @@ use crate::libemax::{
 use crate::storage::{
     SavedSettings, delete_cookie_store, has_cookie_store, load_settings, save_settings,
 };
-use crate::workday::{Permesso, compute_badge_slots, format_minutes, is_working_day, validate_day};
+use crate::workday::{
+    Permesso, check_day, compute_badge_slots, format_minutes, is_working_day, validate_day,
+};
 
 const WORKDAY_START_MINUTES: i32 = 8 * 60;
 const WORKDAY_END_MINUTES: i32 = 19 * 60;
@@ -59,6 +61,32 @@ struct DayPlan {
     permessi: Vec<Permesso>,
     slots: Vec<(String, String)>,
     already_filled: bool,
+}
+
+fn month_report(
+    first: NaiveDate,
+    permessi: &[Permesso],
+    badges: &[(NaiveDate, i32, i32)],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut date = first;
+    while date.month() == first.month() {
+        if is_working_day(date) {
+            let day_badges: Vec<(i32, i32)> = badges
+                .iter()
+                .filter(|(d, _, _)| *d == date)
+                .map(|&(_, start, end)| (start, end))
+                .collect();
+            let day_permessi: Vec<Permesso> = permessi
+                .iter()
+                .filter(|p| p.date == date)
+                .cloned()
+                .collect();
+            lines.extend(check_day(date, &day_badges, &day_permessi));
+        }
+        date = date.succ_opt().unwrap();
+    }
+    lines
 }
 
 fn build_day_plans(
@@ -376,6 +404,7 @@ struct LibeminApp {
     batch_booking: BatchBookingDraft,
     workplace_options: Vec<LookupItem>,
     batch_results: Vec<BatchBookingResult>,
+    month_check: Option<(NaiveDate, Vec<String>)>,
     status: StatusMessage,
     busy_message: Option<String>,
     pending_job: Option<PendingJob>,
@@ -393,6 +422,7 @@ enum JobResult {
     RestoreSession(Result<RestoreSessionSuccess, String>),
     SubmitBatch(Result<SubmitBatchSuccess, String>),
     GenerateDays(Result<Vec<DayPlan>, String>),
+    CheckMonth(Result<(NaiveDate, Vec<String>), String>),
 }
 
 struct LoginSuccess {
@@ -440,6 +470,7 @@ impl LibeminApp {
             batch_booking: BatchBookingDraft::with_today(),
             workplace_options: Vec::new(),
             batch_results: Vec::new(),
+            month_check: None,
             status: StatusMessage::default(),
             busy_message: None,
             pending_job: None,
@@ -582,6 +613,13 @@ impl LibeminApp {
                             to_fill, filled
                         ),
                     );
+                }
+                Err(error) => self.set_status(StatusKind::Error, error),
+            },
+            JobResult::CheckMonth(result) => match result {
+                Ok(report) => {
+                    self.month_check = Some(report);
+                    self.set_status(StatusKind::Info, "Controllo del mese completato");
                 }
                 Err(error) => self.set_status(StatusKind::Error, error),
             },
@@ -900,6 +938,36 @@ impl LibeminApp {
                 Ok(build_day_plans(dates, &defaults, &permessi, &badges))
             })();
             JobResult::GenerateDays(result.map_err(|error| error.to_string()))
+        });
+    }
+
+    fn check_month(&mut self) {
+        let Some(date) = parse_ui_date(&self.batch_booking.range_start) else {
+            self.set_status(StatusKind::Error, "Data di inizio non valida");
+            return;
+        };
+        if self.api.is_none() {
+            self.set_status(StatusKind::Error, "Esegui prima il login");
+            return;
+        }
+
+        let first = date.with_day(1).unwrap();
+        let last = first
+            .checked_add_months(chrono::Months::new(1))
+            .unwrap()
+            .pred_opt()
+            .unwrap();
+        let base_url = self.settings.base_url.clone();
+        let language = self.settings.language.clone();
+
+        self.start_job("Controllo del mese in corso...", move || {
+            let result = (|| -> anyhow::Result<(NaiveDate, Vec<String>)> {
+                let api = LibemaxApi::new(&base_url, &language)?;
+                let permessi = api.list_permessi(first, last)?;
+                let badges = api.list_badges(first, last)?;
+                Ok((first, month_report(first, &permessi, &badges)))
+            })();
+            JobResult::CheckMonth(result.map_err(|error| error.to_string()))
         });
     }
 
@@ -1260,10 +1328,35 @@ impl eframe::App for LibeminApp {
                         });
 
                     ui.add_space(12.0);
-                    if ui.button("Genera giorni").clicked() {
-                        self.generate_day_overrides();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Genera giorni").clicked() {
+                            self.generate_day_overrides();
+                        }
+                        if ui.button("Controlla mese").clicked() {
+                            self.check_month();
+                        }
+                    });
                 });
+
+                if let Some((month, lines)) = &self.month_check {
+                    ui.add_space(14.0);
+                    ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("Controllo mese {}", month.format("%m/%Y")))
+                                .strong(),
+                        );
+                        if lines.is_empty() {
+                            ui.label(
+                                RichText::new("Nessun problema")
+                                    .color(Color32::from_rgb(60, 170, 110)),
+                            );
+                        }
+                        for line in lines {
+                            ui.label(RichText::new(line).color(Color32::from_rgb(220, 160, 60)));
+                        }
+                    });
+                }
 
                 if !self.batch_booking.day_overrides.is_empty() {
                     ui.add_space(14.0);
@@ -1428,6 +1521,25 @@ impl eframe::App for LibeminApp {
 mod tests {
     use super::*;
     use crate::workday::Permesso;
+
+    #[test]
+    fn month_report_lists_only_problem_days() {
+        let first = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
+        let mut badges = vec![];
+        for day in 1..=28 {
+            // fill every day fully except 3 Feb
+            let date = NaiveDate::from_ymd_opt(2027, 2, day).unwrap();
+            if day != 3 {
+                badges.push((date, 540, 780));
+                badges.push((date, 840, 1080));
+            }
+        }
+        let r = month_report(first, &[], &badges);
+        assert_eq!(
+            r,
+            vec!["Me 03/02/2027: 00:00 (badge 00:00 + permessi 00:00)".to_owned()]
+        );
+    }
 
     #[test]
     fn day_plans_skip_and_mark() {
