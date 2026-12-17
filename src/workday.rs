@@ -13,7 +13,11 @@ pub struct Permesso {
 
 impl Permesso {
     pub fn minutes(&self) -> i32 {
-        if self.whole_day { DAY_TARGET_MINUTES } else { self.end - self.start }
+        if self.whole_day {
+            DAY_TARGET_MINUTES
+        } else {
+            self.end - self.start
+        }
     }
 }
 
@@ -40,7 +44,19 @@ pub fn is_working_day(date: NaiveDate) -> bool {
     if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
         return false;
     }
-    let fixed = [(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (10, 4), (11, 1), (12, 8), (12, 25), (12, 26)];
+    let fixed = [
+        (1, 1),
+        (1, 6),
+        (4, 25),
+        (5, 1),
+        (6, 2),
+        (8, 15),
+        (10, 4),
+        (11, 1),
+        (12, 8),
+        (12, 25),
+        (12, 26),
+    ];
     let easter_monday = easter_sunday(date.year()) + Days::new(1);
     !(fixed.contains(&(date.month(), date.day())) || date == easter_monday)
 }
@@ -82,7 +98,13 @@ pub fn compute_badge_slots(defaults: &[(i32, i32)], permessi: &[Permesso]) -> Ve
 
 pub fn validate_day(slots: &[(i32, i32)], permessi: &[Permesso]) -> Result<(), String> {
     let overlaps = slots.iter().any(|&slot| {
-        permessi.iter().any(|p| if p.whole_day { true } else { overlap(slot, (p.start, p.end)).is_some() })
+        permessi.iter().any(|p| {
+            if p.whole_day {
+                true
+            } else {
+                overlap(slot, (p.start, p.end)).is_some()
+            }
+        })
     });
     if overlaps {
         return Err("si sovrappone al permesso".to_owned());
@@ -107,9 +129,17 @@ pub fn check_day(date: NaiveDate, badges: &[(i32, i32)], permessi: &[Permesso]) 
     let mut out = Vec::new();
     for &b in badges {
         for p in permessi {
-            let range = if p.whole_day { Some(b) } else { overlap(b, (p.start, p.end)) };
+            let range = if p.whole_day {
+                Some(b)
+            } else {
+                overlap(b, (p.start, p.end))
+            };
             if let Some((s, e)) = range {
-                out.push(format!("{label}: sovrapposizione {}–{}", format_minutes(s), format_minutes(e)));
+                out.push(format!(
+                    "{label}: sovrapposizione {}–{}",
+                    format_minutes(s),
+                    format_minutes(e)
+                ));
             }
         }
     }
@@ -130,7 +160,6 @@ pub fn format_minutes(m: i32) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,10 +172,22 @@ mod tests {
         h.parse::<i32>().unwrap() * 60 + m.parse::<i32>().unwrap()
     }
     fn p(date: NaiveDate, start: &str, end: &str) -> Permesso {
-        Permesso { date, start: t(start), end: t(end), whole_day: false, tipo: "ROL".to_owned() }
+        Permesso {
+            date,
+            start: t(start),
+            end: t(end),
+            whole_day: false,
+            tipo: "ROL".to_owned(),
+        }
     }
     fn whole(date: NaiveDate) -> Permesso {
-        Permesso { date, start: 0, end: 0, whole_day: true, tipo: "FERIE".to_owned() }
+        Permesso {
+            date,
+            start: 0,
+            end: 0,
+            whole_day: true,
+            tipo: "FERIE".to_owned(),
+        }
     }
     fn def() -> [(i32, i32); 2] {
         [(t("09:00"), t("13:00")), (t("14:00"), t("18:00"))]
@@ -176,17 +217,31 @@ mod tests {
         assert_eq!(compute_badge_slots(&def, &[]), def.to_vec());
         assert_eq!(
             compute_badge_slots(&def, &[p(day, "10:00", "11:00")]),
-            vec![(t("09:00"), t("10:00")), (t("11:00"), t("13:00")), (t("14:00"), t("18:00"))]
+            vec![
+                (t("09:00"), t("10:00")),
+                (t("11:00"), t("13:00")),
+                (t("14:00"), t("18:00"))
+            ]
         );
-        assert_eq!(compute_badge_slots(&def, &[p(day, "09:00", "13:00")]), vec![(t("14:00"), t("18:00"))]);
+        assert_eq!(
+            compute_badge_slots(&def, &[p(day, "09:00", "13:00")]),
+            vec![(t("14:00"), t("18:00"))]
+        );
         assert_eq!(
             compute_badge_slots(&def, &[p(day, "09:00", "13:00"), p(day, "14:00", "18:00")]),
             vec![]
         );
-        assert_eq!(compute_badge_slots(&def, &[p(day, "08:00", "16:00")]), vec![]);
+        assert_eq!(
+            compute_badge_slots(&def, &[p(day, "08:00", "16:00")]),
+            vec![]
+        );
         assert_eq!(
             compute_badge_slots(&def, &[p(day, "15:00", "17:00")]),
-            vec![(t("09:00"), t("13:00")), (t("14:00"), t("15:00")), (t("17:00"), t("18:00"))]
+            vec![
+                (t("09:00"), t("13:00")),
+                (t("14:00"), t("15:00")),
+                (t("17:00"), t("18:00"))
+            ]
         );
         assert_eq!(compute_badge_slots(&def, &[whole(day)]), vec![]);
     }
@@ -195,7 +250,11 @@ mod tests {
         let s = compute_badge_slots(&def(), &[p(d("17/12/2026"), "10:15", "11:45")]);
         assert_eq!(
             s,
-            vec![(t("09:00"), t("10:15")), (t("11:45"), t("13:00")), (t("14:00"), t("18:00"))]
+            vec![
+                (t("09:00"), t("10:15")),
+                (t("11:45"), t("13:00")),
+                (t("14:00"), t("18:00"))
+            ]
         );
         // badge 390 + permesso 90 = 480
     }
@@ -208,19 +267,35 @@ mod tests {
                 .unwrap_err()
                 .contains("sovrappone")
         );
-        assert!(validate_day(&def(), &[p(day, "18:00", "19:00")]).unwrap_err().contains("8 ore"));
-        assert!(validate_day(&[(t("09:00"), t("10:00"))], &[whole(day)]).unwrap_err().contains("sovrappone"));
+        assert!(
+            validate_day(&def(), &[p(day, "18:00", "19:00")])
+                .unwrap_err()
+                .contains("8 ore")
+        );
+        assert!(
+            validate_day(&[(t("09:00"), t("10:00"))], &[whole(day)])
+                .unwrap_err()
+                .contains("sovrappone")
+        );
     }
     #[test]
     fn month_check_messages() {
         let day = d("22/12/2026"); // Tuesday
         assert_eq!(
-            check_day(day, &[(t("14:00"), t("18:00"))], &[p(day, "09:00", "11:00")]),
+            check_day(
+                day,
+                &[(t("14:00"), t("18:00"))],
+                &[p(day, "09:00", "11:00")]
+            ),
             vec!["Ma 22/12/2026: 06:00 (badge 04:00 + permessi 02:00)".to_owned()]
         );
         assert_eq!(check_day(day, &def(), &[]), Vec::<String>::new());
         assert_eq!(
-            check_day(day, &[(t("09:00"), t("13:00"))], &[p(day, "08:00", "16:00")]),
+            check_day(
+                day,
+                &[(t("09:00"), t("13:00"))],
+                &[p(day, "08:00", "16:00")]
+            ),
             vec!["Ma 22/12/2026: sovrapposizione 09:00–13:00".to_owned()]
         );
     }
