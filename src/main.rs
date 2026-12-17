@@ -1,5 +1,6 @@
 mod libemax;
 mod storage;
+mod workday;
 
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
