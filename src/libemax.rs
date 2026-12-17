@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use cookie_store::{CookieStore, serde::json as cookie_store_json};
 use regex::Regex;
 use reqwest::blocking::{Client, Response};
@@ -17,6 +17,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::storage::cookie_store_path;
+use crate::workday::Permesso;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LookupItem {
@@ -495,6 +496,113 @@ impl LibemaxApi {
                 },
             })
             .collect()
+    }
+
+    pub fn list_permessi(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<Permesso>> {
+        let columns = [
+            "checkbox",
+            "data_inserimento",
+            "dipendente",
+            "tipo",
+            "periodo",
+            "durata",
+            "note",
+            "stato",
+            "id",
+        ];
+        let mut permessi = Vec::new();
+        for row in self.fetch_datatable("admin_richiesta", &columns, from, to)? {
+            let field =
+                |name: &str| strip_html(row.get(name).and_then(Value::as_str).unwrap_or(""));
+            if is_cancelled(&field("stato")) {
+                continue;
+            }
+            permessi.extend(parse_periodo(&field("periodo"), &field("tipo"))?);
+        }
+        permessi.retain(|p| p.date >= from && p.date <= to);
+        Ok(permessi)
+    }
+
+    pub fn list_badges(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<(NaiveDate, i32, i32)>> {
+        let columns = [
+            "checkbox",
+            "dipendente",
+            "cliente",
+            "cliente_indirizzo",
+            "attivita",
+            "ora_inizio",
+            "ora_fine",
+            "ore",
+            "descrizione_attivita",
+            "latitudine_start",
+            "latitudine_end",
+            "stato",
+            "tipo",
+            "codice_dispositivo",
+            "note",
+            "id",
+            "dipendente_id",
+            "cliente_id",
+            "ore_ord",
+        ];
+        let mut badges = Vec::new();
+        for row in self.fetch_datatable("admin_timbratura", &columns, from, to)? {
+            let field =
+                |name: &str| strip_html(row.get(name).and_then(Value::as_str).unwrap_or(""));
+            let (date, start) = parse_badge_time(&field("ora_inizio"))?;
+            let (_, end) = parse_badge_time(&field("ora_fine"))?;
+            badges.push((date, start, end));
+        }
+        Ok(badges)
+    }
+
+    fn fetch_datatable(
+        &self,
+        name: &str,
+        columns: &[&str],
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<Value>> {
+        let url = self
+            .base_url
+            .join(&format!(
+                "/app-timbrature/{}/ajax/{}.datatable",
+                self.language, name
+            ))
+            .context("failed to build datatable URL")?;
+        // ponytail: length=1000 per request; page with start= if a range ever holds more rows.
+        let mut query = vec![
+            ("draw".to_string(), "1".to_string()),
+            ("start".to_string(), "0".to_string()),
+            ("length".to_string(), "1000".to_string()),
+            (
+                "data_range".to_string(),
+                format!("{} - {}", from.format("%d/%m/%Y"), to.format("%d/%m/%Y")),
+            ),
+        ];
+        for (i, column) in columns.iter().enumerate() {
+            query.push((format!("columns[{i}][data]"), column.to_string()));
+            query.push((format!("columns[{i}][searchable]"), "true".to_string()));
+            query.push((format!("columns[{i}][orderable]"), "true".to_string()));
+        }
+
+        let response = self
+            .client
+            .get(url.clone())
+            .header("X-Requested-With", "XMLHttpRequest")
+            .query(&query)
+            .send()
+            .with_context(|| format!("request failed for {}", url))?;
+        let text = response
+            .text()
+            .with_context(|| format!("failed to read datatable body from {}", url))?;
+        let _ = self.persist_cookie_store();
+
+        parse_datatable_rows(&text)
     }
 
     fn fetch_html(&self, url: &Url) -> Result<String> {
@@ -1027,6 +1135,96 @@ fn as_string(value: &Value) -> Option<String> {
     }
 }
 
+fn parse_datatable_rows(body: &str) -> Result<Vec<Value>> {
+    if looks_like_login_page(body) {
+        bail!("Sessione non autenticata o scaduta: effettua di nuovo il login")
+    }
+    let value: Value = serde_json::from_str(body)
+        .with_context(|| format!("failed to parse datatable response: {}", body.trim()))?;
+    value
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .context("datatable response has no data array")
+}
+
+fn is_cancelled(stato: &str) -> bool {
+    let stato = stato.to_lowercase();
+    stato.contains("rifiutat") || stato.contains("annullat")
+}
+
+fn strip_html(s: &str) -> String {
+    let tags = Regex::new(r"<[^>]*>").expect("valid regex");
+    tags.replace_all(s, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_periodo(periodo: &str, tipo: &str) -> Result<Vec<Permesso>> {
+    let timed = Regex::new(
+        r"Da \S+ (\d{2}/\d{2}/\d{4}) (\d{2}:\d{2}) a \S+ (\d{2}/\d{2}/\d{4}) (\d{2}:\d{2})",
+    )
+    .expect("valid regex");
+    let whole = Regex::new(r"Giornate intere da \S+ (\d{2}/\d{2}/\d{4}) a \S+ (\d{2}/\d{2}/\d{4})")
+        .expect("valid regex");
+
+    if let Some(c) = whole.captures(periodo) {
+        let (first, last) = (parse_date(&c[1])?, parse_date(&c[2])?);
+        let mut out = Vec::new();
+        let mut date = first;
+        while date <= last {
+            out.push(Permesso {
+                date,
+                start: 0,
+                end: 0,
+                whole_day: true,
+                tipo: tipo.to_string(),
+            });
+            date = date.succ_opt().context("data fuori intervallo")?;
+        }
+        return Ok(out);
+    }
+
+    if let Some(c) = timed.captures(periodo) {
+        let (first, last) = (parse_date(&c[1])?, parse_date(&c[3])?);
+        let (first_start, last_end) = (minutes(&c[2])?, minutes(&c[4])?);
+        let mut out = Vec::new();
+        let mut date = first;
+        while date <= last {
+            let start = if date == first { first_start } else { 0 }.max(9 * 60);
+            let end = if date == last { last_end } else { 24 * 60 }.min(18 * 60);
+            if start < end {
+                out.push(Permesso {
+                    date,
+                    start,
+                    end,
+                    whole_day: false,
+                    tipo: tipo.to_string(),
+                });
+            }
+            date = date.succ_opt().context("data fuori intervallo")?;
+        }
+        return Ok(out);
+    }
+
+    bail!("Periodo del permesso non riconosciuto: {periodo}")
+}
+
+fn parse_badge_time(value: &str) -> Result<(NaiveDate, i32)> {
+    let re = Regex::new(r"(\d{2}/\d{2}/\d{4}) (\d{2}:\d{2})").expect("valid regex");
+    let c = re
+        .captures(value)
+        .with_context(|| format!("Orario del badge non riconosciuto: {value}"))?;
+    Ok((parse_date(&c[1])?, minutes(&c[2])?))
+}
+
+fn minutes(hhmm: &str) -> Result<i32> {
+    let time = NaiveTime::parse_from_str(hhmm, "%H:%M")
+        .with_context(|| format!("orario non valido: {hhmm}"))?;
+    Ok(time.hour() as i32 * 60 + time.minute() as i32)
+}
+
 fn parse_lookup_items(body: &str) -> Result<Vec<LookupItem>> {
     let value: Value = serde_json::from_str(body)
         .with_context(|| format!("failed to parse lookup response: {}", body.trim()))?;
@@ -1210,4 +1408,72 @@ fn absolutize_url(base: &Url, raw: &str) -> Result<Url> {
 
 fn selector(value: &str) -> Selector {
     Selector::parse(value).expect("static selector must be valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%d/%m/%Y").unwrap()
+    }
+
+    #[test]
+    fn periodo_timed() {
+        let v = parse_periodo("Da Gi 31/12/2026 09:00 a Gi 31/12/2026 13:00", "ROL").unwrap();
+        assert_eq!(
+            v,
+            vec![Permesso {
+                date: d("31/12/2026"),
+                start: 540,
+                end: 780,
+                whole_day: false,
+                tipo: "ROL".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn periodo_whole_days_across_year() {
+        let v = parse_periodo("Giornate intere da Gi 31/12/2026 a Ma 05/01/2027", "Ferie").unwrap();
+        assert_eq!(v.len(), 6);
+        assert!(v.iter().all(|p| p.whole_day));
+        assert_eq!(v[0].date, d("31/12/2026"));
+        assert_eq!(v[5].date, d("05/01/2027"));
+    }
+
+    #[test]
+    fn periodo_garbage_is_error() {
+        assert!(parse_periodo("boh", "ROL").is_err());
+    }
+
+    #[test]
+    fn stato_filter() {
+        assert!(!is_cancelled("Approvata"));
+        assert!(!is_cancelled("In attesa"));
+        assert!(is_cancelled("Rifiutata"));
+        assert!(is_cancelled("Annullata"));
+    }
+
+    #[test]
+    fn html_stripped() {
+        assert_eq!(
+            strip_html("Da <span>Gi</span> 31/12/2026  09:00"),
+            "Da Gi 31/12/2026 09:00"
+        );
+    }
+
+    #[test]
+    fn datatable_rows_and_login_page() {
+        assert_eq!(
+            parse_datatable_rows(r#"{"recordsTotal":1,"data":[{"tipo":"ROL"}]}"#)
+                .unwrap()
+                .len(),
+            1
+        );
+        let err = parse_datatable_rows(r#"<form class="form-login">"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Sessione non autenticata"));
+    }
 }
